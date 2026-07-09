@@ -12,3 +12,7 @@ venv/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
+
+# Serialized model file written by the `remote` demo app
+remote.pkg
+*.pkg
