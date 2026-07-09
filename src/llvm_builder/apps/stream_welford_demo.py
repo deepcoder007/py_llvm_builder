@@ -7,41 +7,79 @@ Running population variance of every sample seen so far, updated per sample:
 
 The framework carries (n, sum, sumsq) across micro-batches. polars has no
 cross-batch expanding variance, so its per-batch result restarts at each seam.
+The B-wide streaming kernel is expanded inline (no `StreamingJit` base class).
 """
-import os
-import sys
-
-
 import numpy as np
 import polars as pl
 import llvm_builder_cffi as llvm
-from llvm_builder.stream_util import StreamingJit, run_stream_bench
+from llvm_builder.stream_util import run_stream_bench, B
 
 
-class VarStream(StreamingJit):
-    def extra_fields(self):
-        return [llvm.DType.f64("n"), llvm.DType.f64("sm"), llvm.DType.f64("sq")]
+class VarStream:
+    """A B-wide online-variance kernel carrying (n, sm, sq), built/run inline."""
 
-    def configure(self, ctx):
-        for f in ("n", "sm", "sq"):
-            ctx.set_float64(f, 0.0)
+    def __init__(self):
+        width = B
+        self._win = np.zeros(width, dtype=np.float64)   # input window (kept alive)
+        self._out = np.zeros(width, dtype=np.float64)   # output window (kept alive)
 
-    def emit(self, ctx, out, a, chunk):
-        n = ctx["n"].load()
-        sm = ctx["sm"].load()
-        sq = ctx["sq"].load()
-        one = llvm.Value.from_float64(1.0)
-        for j in range(chunk):
-            x = a[llvm.Value.from_int32(j)].load()
-            n = n + one
-            sm = sm + x
-            sq = sq + x * x
-            mean = sm / n
-            var = sq / n - mean * mean
-            out[llvm.Value.from_int32(j)].store(var)
-        ctx["n"].store(n)
-        ctx["sm"].store(sm)
-        ctx["sq"].store(sq)
+        f64 = llvm.DType.f64("")
+        arr_ft = f64.array("", width)
+        ctx_ft = llvm.DType.mk_struct("sctx", [
+            arr_ft.ref("a"), arr_ft.ref("out"), llvm.DType.i32("idx"),
+            llvm.DType.f64("n"), llvm.DType.f64("sm"), llvm.DType.f64("sq"),
+        ])
+
+        jit = llvm.Executor(ctx_ft)
+        cursor = llvm.Cursor("stream", ctx_ft)
+        with llvm.CursorContext(cursor):
+            mod = cursor.main_module()
+            fn = mod.create_function("tick_fn")
+            with llvm.FunctionContext(fn):
+                ctx = llvm.Value.context()
+                out = ctx["out"]
+                a = ctx["a"]
+                n = ctx["n"].load()             # load the 3 carries once
+                sm = ctx["sm"].load()
+                sq = ctx["sq"].load()
+                one = llvm.Value.from_float64(1.0)
+                for j in range(width):
+                    x = a[llvm.Value.from_int32(j)].load()
+                    n = n + one
+                    sm = sm + x
+                    sq = sq + x * x
+                    mean = sm / n
+                    var = sq / n - mean * mean
+                    out[llvm.Value.from_int32(j)].store(var)
+                ctx["n"].store(n)               # store the 3 carries back once
+                ctx["sm"].store(sm)
+                ctx["sq"].store(sq)
+                llvm.FunctionContext.do_return(0)
+            assert mod.is_init()
+        pkg = llvm.Package()
+        pkg.add(cursor)
+        jit.add_package(pkg)
+
+        ns = jit.get_global_namespace()
+        ctx_obj = llvm.RuntimeObject.from_type(ns.struct_info("sctx"))
+        ctx_obj.allocate()
+        self._a_obj = llvm.RuntimeObject.from_numpy(arr_ft, self._win)
+        self._o_obj = llvm.RuntimeObject.from_numpy(arr_ft, self._out)
+        ctx_obj.set_object("a", self._a_obj)
+        ctx_obj.set_object("out", self._o_obj)
+        self._jit = jit
+        self._ctx = ctx_obj
+        for name in ("n", "sm", "sq"):          # initial carries, pre-freeze
+            ctx_obj.set_float64(name, 0.0)
+        ctx_obj.freeze()
+        self._cb = ns.event_fn_info("tick_fn").bind(ctx_obj)
+
+    def tick(self, batch):
+        k = batch.shape[0]
+        self._win[:k] = batch
+        self._ctx.set_int32("idx", 0)
+        self._cb.on_event()
+        return self._out[:k]
 
 
 def var_pure_stream(batches):

@@ -66,40 +66,73 @@ def realtime_batches(N, batch=B, seed=SEED):
 # workers -- each runs in its own process; heavy deps imported lazily inside
 # ==========================================================================
 def w_framework(N):
+    import numpy as np
     import llvm_builder_cffi as llvm
-    from llvm_builder.stream_util import StreamingJit
 
-    class EmaSumStream(StreamingJit):
-        def extra_fields(self):
-            return [llvm.DType.f64("s"), llvm.DType.f64("alpha"),
-                    llvm.DType.f64("acc")]
+    # A B-wide streaming EMA kernel that ALSO carries an output-sum accumulator
+    # `acc`, so the reduction lives inside the JIT. Built inline (no
+    # `StreamingJit` base class): the input/output are B-sized numpy windows,
+    # `idx` is reset to 0 each tick, and (s, acc) persist across ticks.
+    width = B
+    win = np.zeros(width, dtype=np.float64)       # input window (kept alive)
+    out_win = np.zeros(width, dtype=np.float64)   # output window (kept alive)
 
-        def configure(self, ctx):
-            ctx.set_float64("alpha", ALPHA)
-            ctx.set_float64("s", 0.0)
-            ctx.set_float64("acc", 0.0)
+    f64 = llvm.DType.f64("")
+    arr_ft = f64.array("", width)
+    ctx_ft = llvm.DType.mk_struct("sctx", [
+        arr_ft.ref("a"), arr_ft.ref("out"), llvm.DType.i32("idx"),
+        llvm.DType.f64("s"), llvm.DType.f64("alpha"), llvm.DType.f64("acc"),
+    ])
 
-        def emit(self, ctx, out, a, chunk):
-            s = ctx["s"].load()
+    jit = llvm.Executor(ctx_ft)
+    cursor = llvm.Cursor("stream", ctx_ft)
+    with llvm.CursorContext(cursor):
+        mod = cursor.main_module()
+        fn = mod.create_function("tick_fn")
+        with llvm.FunctionContext(fn):
+            ctx = llvm.Value.context()
+            out = ctx["out"]
+            a = ctx["a"]
+            s = ctx["s"].load()                   # load carries once
             alpha = ctx["alpha"].load()
             acc = ctx["acc"].load()
             om = llvm.Value.from_float64(1.0) - alpha
-            for j in range(chunk):
+            for j in range(width):
                 x = a[llvm.Value.from_int32(j)].load()
                 s = alpha * x + om * s
                 out[llvm.Value.from_int32(j)].store(s)
                 acc = acc + s
-            ctx["s"].store(s)
+            ctx["s"].store(s)                     # store carries back once
             ctx["acc"].store(acc)
+            llvm.FunctionContext.do_return(0)
+        assert mod.is_init()
+    pkg = llvm.Package()
+    pkg.add(cursor)
+    jit.add_package(pkg)
 
-    jit = EmaSumStream()                       # build excluded from timing
+    ns = jit.get_global_namespace()
+    ctx_obj = llvm.RuntimeObject.from_type(ns.struct_info("sctx"))
+    ctx_obj.allocate()
+    a_obj = llvm.RuntimeObject.from_numpy(arr_ft, win)      # keep alive
+    o_obj = llvm.RuntimeObject.from_numpy(arr_ft, out_win)  # keep alive
+    ctx_obj.set_object("a", a_obj)
+    ctx_obj.set_object("out", o_obj)
+    ctx_obj.set_float64("alpha", ALPHA)
+    ctx_obj.set_float64("s", 0.0)
+    ctx_obj.set_float64("acc", 0.0)
+    ctx_obj.freeze()
+    cb = ns.event_fn_info("tick_fn").bind(ctx_obj)          # build excluded from timing
+
     n = 0
     t0 = time.perf_counter()
     for b in realtime_batches(N):
-        jit.tick(b)
-        n += b.shape[0]
+        k = b.shape[0]
+        win[:k] = b
+        ctx_obj.set_int32("idx", 0)
+        cb.on_event()
+        n += k
     ms = (time.perf_counter() - t0) * 1e3
-    return jit._ctx.get_float64("acc"), jit._ctx.get_float64("s"), n, ms
+    return ctx_obj.get_float64("acc"), ctx_obj.get_float64("s"), n, ms
 
 
 def w_numba(N):

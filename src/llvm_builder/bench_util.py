@@ -19,8 +19,11 @@ Design facts shared by every demo (learned the hard way in the EMA demo):
   * Within one fire, load each carry once, thread it through the CHUNK steps in
     SSA, and store it back once (the per-fn memory is sealed).
 
-`ChunkedJit` below captures that boilerplate; a demo only supplies the ctx
-struct fields, the per-element kernel body, and how to seed/reset state.
+Each demo expands this whole build/run lifecycle INLINE (there is no shared
+`ChunkedJit` base class): it declares its own ctx struct fields, builds the
+CHUNK-wide kernel, and provides `run()` / `result()`. This module keeps only the
+shared pieces the demos still call: the input generator `gaussian_padded`, the
+size-sweep driver `run_sweep`, and the `CHUNK` / sizing constants.
 """
 
 import gc
@@ -28,8 +31,6 @@ import math
 import time
 
 import numpy as np
-
-import llvm_builder_cffi as llvm
 
 SEED = 1234
 CHUNK = 1024  # samples unrolled per kernel invocation (fixed across sizes)
@@ -73,113 +74,6 @@ def best_ms(fn, reps):
     return best
 
 
-class ChunkedJit:
-    """A CHUNK-wide kernel over an N-sample series with carried state.
-
-    Subclass and implement `emit()` (the unrolled kernel body) and, as needed,
-    `extra_fields()`, `n_outputs()`, `configure()`, `seed()`, `start_index()`.
-    See ema_demo for the canonical example.
-    """
-
-    CHUNK = CHUNK
-
-    # -- to override --------------------------------------------------------
-    def extra_fields(self):
-        """Extra ctx scalar fields beyond a/out*/idx (list of DType)."""
-        return []
-
-    def n_outputs(self):
-        """Number of output arrays (named out0, out1, ...)."""
-        return 1
-
-    def emit(self, ctx, outs, base, chunk):
-        """Emit the unrolled kernel body. Override this.
-
-        `ctx` is the context Value, `outs` the list of output array Values,
-        `base` the runtime i32 start index. Must advance ctx['idx'] by chunk.
-        """
-        raise NotImplementedError
-
-    def seed(self):
-        """Reset per-run state on the (frozen) context before firing."""
-        self._ctx.set_int32("idx", self.start_index())
-
-    def start_index(self):
-        return 0
-
-    # -- provided -----------------------------------------------------------
-    def __init__(self, N, a_np):
-        self.N = N
-        chunk = self.CHUNK
-        start = self.start_index()
-        self.fires = math.ceil((N - start) / chunk)
-        T_pad = start + self.fires * chunk
-
-        # from_numpy needs a length EXACTLY equal to the array DType. The input
-        # may be exactly N, or over-padded by the harness (random in [:N], zeros
-        # after). Grow with zeros if short, or take a contiguous view if long.
-        if a_np.shape[0] < T_pad:
-            padded = np.zeros(T_pad, dtype=np.float64)
-            padded[:a_np.shape[0]] = a_np
-            a_np = padded
-        elif a_np.shape[0] > T_pad:
-            a_np = a_np[:T_pad]                   # zero-copy view; tail already 0
-        self._a_pad = a_np                       # keep alive (zero-copy wrap)
-        self.a0 = float(a_np[0])
-
-        f64 = llvm.DType.f64("")
-        arr_ft = f64.array("", T_pad)
-        fields = [arr_ft.ref("a")]
-        for k in range(self.n_outputs()):
-            fields.append(arr_ft.ref(f"out{k}"))
-        fields.append(llvm.DType.i32("idx"))
-        fields += self.extra_fields()
-        ctx_ft = llvm.DType.mk_struct("ctx", fields)
-        assert not ctx_ft._has_error()
-
-        jit = llvm.Executor(ctx_ft)
-        cursor = llvm.Cursor("demo", ctx_ft)
-        with llvm.CursorContext(cursor):
-            mod = cursor.main_module()
-            fn = mod.create_function("run_fn")
-            with llvm.FunctionContext(fn):
-                ctx = llvm.Value.context()
-                outs = [ctx[f"out{k}"] for k in range(self.n_outputs())]
-                base = ctx["idx"].load()
-                self.emit(ctx, outs, base, chunk)
-                llvm.FunctionContext.do_return(0)
-            assert mod.is_init()
-        pkg = llvm.Package()
-        pkg.add(cursor)
-        jit.add_package(pkg)
-
-        ns = jit.get_global_namespace()
-        ctx_obj = llvm.RuntimeObject.from_type(ns.struct_info("ctx"))
-        ctx_obj.allocate()
-        self._a_obj = llvm.RuntimeObject.from_numpy(arr_ft, a_np)
-        ctx_obj.set_object("a", self._a_obj)
-        self._outs = [ctx_obj.get_object(f"out{k}")
-                      for k in range(self.n_outputs())]
-        self._jit = jit
-        self._ctx = ctx_obj
-        self._arr_ft = arr_ft
-        self.configure(ctx_obj)                  # set constant params pre-freeze
-        ctx_obj.freeze()
-        self._cb = ns.event_fn_info("run_fn").bind(ctx_obj)
-
-    def configure(self, ctx):
-        """Set constant scalar params before freeze (override as needed)."""
-
-    def run(self):
-        self.seed()
-        for _ in range(self.fires):
-            self._cb.on_event()
-
-    def result(self, k=0):
-        out = self._outs[k]
-        return np.array([out.get_float64_at(t) for t in range(self.N)])
-
-
 def _fmt_ms(ms):
     return "     skip" if ms is None else f"{ms:>9.2f}"
 
@@ -190,7 +84,8 @@ def run_sweep(name, formula, make_jit, pure_fn, polars_fn, *,
               polars_reps=5, pure_reps=2):
     """Sweep input sizes; verify agreement; print throughput.
 
-    make_jit(N, a_np) -> ChunkedJit ; pure_fn(list) -> seq ; polars_fn(np)->np.
+    make_jit(N, a_np) -> jit (with .run()/.result()) ; pure_fn(list) -> seq ;
+    polars_fn(np) -> np.
     `valid(N)` returns a slice of indices where all three are defined (windowed
     demos); default is the whole range.
     """
@@ -209,7 +104,7 @@ def run_sweep(name, formula, make_jit, pure_fn, polars_fn, *,
                   f"~{need/1e9:.1f} GB working set > {RAM_BUDGET/1e9:.1f} GB --")
             continue
 
-        # Generate already padded (random in [:N], zeros after) so ChunkedJit
+        # Generate already padded (random in [:N], zeros after) so the kernel
         # wraps it directly instead of making a second full-size copy.
         a_np = gaussian_padded(N, N + CHUNK + 8)
         sl = valid(N) if valid else slice(0, N)

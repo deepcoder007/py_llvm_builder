@@ -17,13 +17,17 @@ state and emits an output sample per input sample. Three implementations:
 
 The framework kernel is identical to the batch demos'; only the driver differs
 (a refilled B-window per tick vs one big array).
+
+Each streaming demo expands the build/run lifecycle INLINE (there is no shared
+`StreamingJit` base class): it builds its own B-wide `tick_fn` kernel and
+provides a `tick(batch)` method. This module keeps only the shared pieces the
+demos still call: the feed generator `realtime_batches`, the benchmark driver
+`run_stream_bench`, and the batch-width constant `B`.
 """
 
 import time
 
 import numpy as np
-
-import llvm_builder_cffi as llvm
 
 SEED = 1234
 B = 1024                    # micro-batch size (window width == kernel width)
@@ -39,78 +43,11 @@ def realtime_batches(N, batch=B, seed=SEED):
         n += k
 
 
-class StreamingJit:
-    """A B-wide kernel over a refillable window, carrying state across ticks.
-
-    Subclass and implement `extra_fields`, `configure`, `emit` -- same contract
-    as bench_util.ChunkedJit but the input/output are B-sized numpy windows,
-    and `idx` is reset to 0 each tick (the window always starts at 0) while the
-    carries persist.
-    """
-
-    WIDTH = B
-
-    def extra_fields(self):
-        return []
-
-    def configure(self, ctx):
-        """Set constant params + initial carries before freeze."""
-
-    def emit(self, ctx, out, a, chunk):
-        raise NotImplementedError
-
-    def __init__(self):
-        width = self.WIDTH
-        self._win = np.zeros(width, dtype=np.float64)   # input window (kept alive)
-        self._out = np.zeros(width, dtype=np.float64)   # output window (kept alive)
-
-        f64 = llvm.DType.f64("")
-        arr_ft = f64.array("", width)
-        fields = [arr_ft.ref("a"), arr_ft.ref("out"), llvm.DType.i32("idx")]
-        fields += self.extra_fields()
-        ctx_ft = llvm.DType.mk_struct("sctx", fields)
-
-        jit = llvm.Executor(ctx_ft)
-        cursor = llvm.Cursor("stream", ctx_ft)
-        with llvm.CursorContext(cursor):
-            mod = cursor.main_module()
-            fn = mod.create_function("tick_fn")
-            with llvm.FunctionContext(fn):
-                ctx = llvm.Value.context()
-                self.emit(ctx, ctx["out"], ctx["a"], width)
-                llvm.FunctionContext.do_return(0)
-            assert mod.is_init()
-        pkg = llvm.Package()
-        pkg.add(cursor)
-        jit.add_package(pkg)
-
-        ns = jit.get_global_namespace()
-        ctx_obj = llvm.RuntimeObject.from_type(ns.struct_info("sctx"))
-        ctx_obj.allocate()
-        self._a_obj = llvm.RuntimeObject.from_numpy(arr_ft, self._win)
-        self._o_obj = llvm.RuntimeObject.from_numpy(arr_ft, self._out)
-        ctx_obj.set_object("a", self._a_obj)
-        ctx_obj.set_object("out", self._o_obj)
-        self._jit = jit
-        self._ctx = ctx_obj
-        self.configure(ctx_obj)
-        ctx_obj.freeze()
-        self._cb = ns.event_fn_info("tick_fn").bind(ctx_obj)
-
-    def tick(self, batch):
-        """Process one micro-batch; return a view of its outputs."""
-        k = batch.shape[0]
-        self._win[:k] = batch
-        self._ctx.set_int32("idx", 0)
-        self._cb.on_event()
-        return self._out[:k]
-
-
 def run_stream_bench(name, formula, make_jit, pure_stream, polars_stream,
                      *, N=20_000_000, batch=B, note=None, tol=1e-9):
     """Benchmark a streaming computation three ways over N live samples.
 
-    make_jit() -> StreamingJit ; pure_stream(iter_of_batches) -> np.array ;
+    make_jit() -> jit (with .tick()) ; pure_stream(iter_of_batches) -> np.array ;
     polars_stream(iter_of_batches) -> np.array (or None if not expressible).
     Correctness is checked on a small prefix; throughput on the full stream.
     """
