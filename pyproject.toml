@@ -44,5 +44,5 @@ package-dir = { "" = "src" }
 where = ["src"]
 
 [tool.pytest.ini_options]
-testpaths = ["src/llvm_builder/apps"]
+testpaths = ["tests", "src/llvm_builder/apps"]
 python_files = ["test_*.py"]
