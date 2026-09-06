@@ -48,7 +48,8 @@ def _build_diff_jit():
             # Reads that must observe a store / callee write from a prior section
             # are current-value reads (lazy_load), not entry snapshots (load).
             fx_plus = ctx["fx"].lazy_load()
-            fplus_slot = llvm.FunctionContext.mk_named_stack_var("fx_plus", f64_t, fx_plus)
+            fplus_slot = llvm.Value.mk_stack_var(f64_t)
+            fplus_slot.store(fx_plus)
 
             cur = ctx["x"].lazy_load()   # x + h
             h2 = ctx["h"].load()

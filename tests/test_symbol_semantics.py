@@ -13,7 +13,7 @@ def _callback_fn(_rt_obj):
     return 42
 
 
-def _code_fn_body():
+def _code_fn_body(res5_slot, test_var_slot):
     ctx = llvm.Value.context()
     arg1 = ctx["arg1"].load()
     arg2 = ctx["arg2"].load()
@@ -26,8 +26,8 @@ def _code_fn_body():
     res5 = res3 + res4
     arg4_ptr = ctx["arg4"]
     arg5_ptr = ctx["arg5"]
-    res5.push("res5")
-    (res5 + res5).push("test_var")
+    res5_slot.store(res5)
+    test_var_slot.store(res5 + res5)
     arg4_ptr.store(res5)
     arg5_ptr.store(res5)
     arg4_ptr.store(res5)
@@ -47,18 +47,18 @@ class TestSymbolSemantics(unittest.TestCase):
         def module():
             @llvm.module_fn(jit)
             def sample_fn_name(ctx):
-                llvm.FunctionContext.mk_named_stack_var("test_var", llvm.DType.i32(),
-                                            llvm.Value.from_int32(0))
-                llvm.FunctionContext.mk_named_stack_var("res5", llvm.DType.i32(),
-                                            llvm.Value.from_int32(0))
-                _code_fn_body()
+                test_var_slot = llvm.Value.mk_stack_var(llvm.DType.i32())
+                res5_slot = llvm.Value.mk_stack_var(llvm.DType.i32())
+                test_var_slot.store(llvm.Value.from_int32(0))
+                res5_slot.store(llvm.Value.from_int32(0))
+                _code_fn_body(res5_slot, test_var_slot)
                 llvm.FunctionContext.fence("another_section")
                 arg4 = ctx["arg4"]
                 arg5 = ctx["arg5"]
                 arg6 = ctx["arg6"]
-                res5 = llvm.FunctionContext.pop("res5")
+                res5 = res5_slot.load()
                 arg4.store(res5)
-                arg5.store(llvm.FunctionContext.pop("test_var"))
+                arg5.store(test_var_slot.load())
                 arg6.store(res5)
                 return res5
 

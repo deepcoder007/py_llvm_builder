@@ -13,6 +13,9 @@ binding gaps closed alongside it:
   - collect_inputs             (lb_tensor_collect_inputs + accessors)
   - TensorModel.output_shape   (lb_tensor_model_output_shape)
   - Function.parent_module     (lb_function_parent_module)
+  - Function.has_layout_error  (lb_function_has_layout_error)
+  - FunctionContext.heap_seed  (lb_function_context_heap_seed)
+  - Package.context_type       (lb_package_context_type)
   - __eq__ on the seven handle types that used to fall back to identity
 """
 
@@ -750,6 +753,58 @@ class HandleEqualityTest(unittest.TestCase):
         fn = ns.event_fn_info("eqo_fn")
         self.assertEqual(fn, ns.event_fn_info("eqo_fn"))
         self.assertNotEqual(fn, "not an event fn")
+
+
+class FunctionLayoutErrorTest(unittest.TestCase):
+    def test_normally_built_function_has_no_layout_error(self):
+        ctx_type = llvm.DType.mk_struct("le_ctx", [llvm.DType.i32("a")])
+        cursor = llvm.Cursor("le_cursor", ctx_type)
+        with llvm.CursorContext(cursor):
+            mod = cursor.main_module()
+            fn = mod.create_function("le_fn")
+            with llvm.FunctionContext(fn):
+                llvm.FunctionContext.do_return(0)
+            self.assertFalse(fn.has_layout_error())
+            fn.verify()
+            self.assertFalse(fn.has_layout_error())
+            self.assertFalse(fn._has_error())
+
+
+class HeapSeedReadbackTest(unittest.TestCase):
+    def tearDown(self):
+        llvm.clear_heap_seed()
+
+    def test_seed_round_trips_and_clears(self):
+        llvm.clear_heap_seed()
+        self.assertIsNone(llvm.FunctionContext.heap_seed())
+        llvm.FunctionContext.set_heap_seed(12345)
+        self.assertEqual(llvm.FunctionContext.heap_seed(), 12345)
+        llvm.FunctionContext.clear_heap_seed()
+        self.assertIsNone(llvm.FunctionContext.heap_seed())
+
+    def test_module_level_wrappers_agree(self):
+        llvm.set_heap_seed(777)
+        self.assertEqual(llvm.heap_seed(), 777)
+        self.assertIn("heap_seed", llvm.__all__)
+        llvm.clear_heap_seed()
+        self.assertIsNone(llvm.heap_seed())
+
+
+class PackageContextTypeTest(unittest.TestCase):
+    def test_context_type_round_trips(self):
+        ctx_type = llvm.DType.mk_struct(
+            "pkg_ctx", [llvm.DType.i32("a"), llvm.DType.f32("b")])
+        pkg = llvm.Package(ctx_type)
+        got = pkg.context_type()
+        self.assertFalse(got._has_error())
+        self.assertEqual(got.name(), ctx_type.name())
+        self.assertEqual(got.encode(), ctx_type.encode())
+        self.assertEqual(got.num_fields(), ctx_type.num_fields())
+        # The handle is owned by the caller: dropping it must not disturb the
+        # package, which still answers with a fresh handle.
+        del got
+        again = pkg.context_type()
+        self.assertEqual(again.encode(), ctx_type.encode())
 
 
 class PackageExportsTest(unittest.TestCase):

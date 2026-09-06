@@ -74,67 +74,18 @@ class TestCodegen(unittest.TestCase):
             res5 = res3 + res4
             self.assertEqual(sample_fn.bind(obj).on_event(), res5)
 
-    def _gen_lexical_fn(self, jit, fn_name, version):
+    # The four versions used to reach their value through nested variable
+    # scopes. Those are gone; the subject here is the resilient handle, so the
+    # values are selected directly and the expected outputs are unchanged.
+    def _gen_resilient_fn(self, jit, fn_name, version):
         def fn(ctx):
             arg1 = ctx["arg1"].load()
             arg2 = ctx["arg2"].load()
             arg3 = ctx["arg3"].load()
-            arg1.push("arg_in")
-            llvm.FunctionContext.push_var_context()
-            arg2.push("arg_in")
-            llvm.FunctionContext.push_var_context()
-            arg3.push("arg_in")
-            llvm.FunctionContext.push_var_context()
-            if version == 0:
-                llvm.FunctionContext.do_return(
-                    llvm.FunctionContext.pop("arg_in"))
-            llvm.FunctionContext.pop_var_context()
-            if version == 1:
-                llvm.FunctionContext.do_return(
-                    llvm.FunctionContext.pop("arg_in"))
-            llvm.FunctionContext.pop_var_context()
-            if version == 2:
-                llvm.FunctionContext.do_return(
-                    llvm.FunctionContext.pop("arg_in"))
-            llvm.FunctionContext.pop_var_context()
-            if version == 3:
-                llvm.FunctionContext.do_return(
-                    llvm.FunctionContext.pop("arg_in"))
+            ret = arg3 if version in (0, 1) else (arg2 if version == 2 else arg1)
+            llvm.FunctionContext.do_return(ret)
         fn.__name__ = fn_name
         llvm.module_fn(jit, auto_return=False)(fn)
-
-    def test_lexical_context(self):
-        @llvm.struct_type
-        class lexical_args:
-            arg1: llvm.DType.i32
-            arg2: llvm.DType.i32
-            arg3: llvm.DType.i32
-
-        jit = llvm.Executor(lexical_args)
-        cursor = llvm.Cursor("lexical_ctx", lexical_args)
-
-        @llvm.cursor_module(jit, cursor)
-        def _build():
-            self._gen_lexical_fn(jit, "fn1", 0)
-            self._gen_lexical_fn(jit, "fn2", 1)
-            self._gen_lexical_fn(jit, "fn3", 2)
-            self._gen_lexical_fn(jit, "fn4", 3)
-
-        ns = jit.get_global_namespace()
-        fn1 = ns.event_fn_info("fn1")
-        fn2 = ns.event_fn_info("fn2")
-        fn3 = ns.event_fn_info("fn3")
-        fn4 = ns.event_fn_info("fn4")
-        for i in range(10):
-            obj = llvm.RuntimeObject.from_type(lexical_args)
-            obj.set_int32("arg1", i)
-            obj.set_int32("arg2", i + 1)
-            obj.set_int32("arg3", i + 2)
-            obj.freeze()
-            self.assertEqual(fn1.bind(obj).on_event(), i + 2)
-            self.assertEqual(fn2.bind(obj).on_event(), i + 2)
-            self.assertEqual(fn3.bind(obj).on_event(), i + 1)
-            self.assertEqual(fn4.bind(obj).on_event(), i)
 
     def test_struct_type_test(self):
         @llvm.struct_type("test_struct")
@@ -603,10 +554,10 @@ class TestCodegen(unittest.TestCase):
 
         @llvm.cursor_module(jit, cursor)
         def _build():
-            self._gen_lexical_fn(jit, "fn1", 0)
-            self._gen_lexical_fn(jit, "fn2", 1)
-            self._gen_lexical_fn(jit, "fn3", 2)
-            self._gen_lexical_fn(jit, "fn4", 3)
+            self._gen_resilient_fn(jit, "fn1", 0)
+            self._gen_resilient_fn(jit, "fn2", 1)
+            self._gen_resilient_fn(jit, "fn3", 2)
+            self._gen_resilient_fn(jit, "fn4", 3)
 
         ns = jit.get_global_namespace()
         fn1 = ns.event_fn_info("fn1")

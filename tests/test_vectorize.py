@@ -200,6 +200,81 @@ class VectorizeTest(unittest.TestCase):
             self.assertEqual(obj.get_int32("ci2"), int(row[2]))
 
 
+    def test_bitwise_reductions(self):
+        @llvm.struct_type
+        class bits_ctx:
+            in0: llvm.DType.i32
+            in1: llvm.DType.i32
+            in2: llvm.DType.i32
+            in3: llvm.DType.i32
+            ror: llvm.DType.i32
+            rand: llvm.DType.i32
+            m_or: llvm.DType.i32
+            m_and: llvm.DType.i32
+            m_any: llvm.DType.i32
+            m_all: llvm.DType.i32
+            m_none: llvm.DType.i32
+
+        jit = llvm.Executor(bits_ctx)
+        cursor = llvm.Cursor("bits", bits_ctx)
+
+        @llvm.cursor_module(jit, cursor)
+        def _build():
+            @llvm.module_fn(jit)
+            def bits_fn(ctx):
+                i32 = llvm.DType.i32()
+                lanes = [ctx[f"in{i}"].load() for i in range(4)]
+                v = llvm.Value.vec_from_value(lanes)
+
+                # bitwise reductions over an integer vector -> scalar.
+                ror = v.reduce_or()
+                assert ror.type().is_scalar()
+                ctx["ror"].store(ror)
+                ctx["rand"].store(v.reduce_and())
+
+                # over a <4 x bool> mask, reduce_or == any and reduce_and == all.
+                mask = v.gt(llvm.Value.from_int32(0).splat(4))
+                ctx["m_or"].store(mask.reduce_or().cast(i32))
+                ctx["m_and"].store(mask.reduce_and().cast(i32))
+                ctx["m_any"].store(mask.any().cast(i32))
+                ctx["m_all"].store(mask.all().cast(i32))
+                ctx["m_none"].store(mask.reduce_or().bit_not().cast(i32))
+
+        ns = jit.get_global_namespace()
+        args = ns.struct_info("bits_ctx")
+        fn = ns.event_fn_info("bits_fn")
+
+        rows = [
+            (1, 2, 4, 8),
+            (7, 3, 15, 11),
+            (0, 0, 0, 0),
+            (5, 0, 5, 5),
+        ]
+        for row in rows:
+            obj = llvm.RuntimeObject.from_type(args)
+            obj.allocate()
+            for i in range(4):
+                obj.set_int32(f"in{i}", row[i])
+            obj.freeze()
+            fn.bind(obj).on_event()
+
+            want_or = 0
+            want_and = -1
+            for x in row:
+                want_or |= x
+                want_and &= x
+            self.assertEqual(obj.get_int32("ror"), want_or)
+            self.assertEqual(obj.get_int32("rand"), want_and)
+
+            want_any = 1 if any(x > 0 for x in row) else 0
+            want_all = 1 if all(x > 0 for x in row) else 0
+            self.assertEqual(obj.get_int32("m_or"), want_any)
+            self.assertEqual(obj.get_int32("m_and"), want_all)
+            self.assertEqual(obj.get_int32("m_any"), want_any)
+            self.assertEqual(obj.get_int32("m_all"), want_all)
+            self.assertEqual(obj.get_int32("m_none"), 0 if want_any else 1)
+
+
     def test_prefix_sum(self):
         @llvm.struct_type
         class scan_ctx:

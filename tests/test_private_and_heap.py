@@ -183,6 +183,35 @@ class HeapMemoryTest(unittest.TestCase):
 
         self.assertFalse(llvm.ErrorContext.has_error())
 
+    def test_depth_cap_unsatisfiable(self):
+        # The ctx's only blob sits inside the "layer" ref, so reaching it costs
+        # two dependent loads. Capping at one leaves nowhere to put the cell,
+        # which fails the same way an overflow does.
+        llvm.ErrorContext.clear()
+        layer = llvm.DType.mk_struct("heap_cap_layer", [
+            llvm.DType.heap("scratch", 128),
+            llvm.DType.i64("tag"),
+        ])
+        ctx = llvm.DType.mk_struct("heap_cap_ctx", [
+            llvm.DType.i64("n"),
+            layer.ref("layer"),
+        ])
+        cursor = llvm.Cursor("heap_cap", ctx)
+
+        with llvm.CursorContext(cursor):
+            mod = cursor.main_module()
+            capped = mod.create_function("heap_cap_fn")
+            with llvm.FunctionContext(capped):
+                v = llvm.Value.mk_local_heap_var(llvm.DType.i64(), max_indirections=1)
+                self.assertTrue(v._has_error())
+                llvm.FunctionContext.do_return(0)
+            self.assertTrue(capped._has_error())
+            self.assertIn("heap_cap_fn", capped._error_log())
+            self.assertIn("at most 1 indirection", capped._error_log())
+            self.assertFalse(llvm.ErrorContext.has_error())
+
+        llvm.ErrorContext.clear()
+
 
 class NamedHeapVarTest(unittest.TestCase):
     """Mirrors src/unit_tests/test_named_heap_var.x.cpp.
